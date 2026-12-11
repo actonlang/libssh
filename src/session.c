@@ -65,8 +65,6 @@
 ssh_session ssh_new(void)
 {
     ssh_session session = NULL;
-    char *id = NULL;
-    int rc;
 
     session = calloc(1, sizeof (struct ssh_session_struct));
     if (session == NULL) {
@@ -169,59 +167,6 @@ ssh_session ssh_new(void)
     }
 #endif /* WITH_GSSAPI */
 
-    id = strdup("%d/.ssh/id_ed25519");
-    if (id == NULL) {
-        goto err;
-    }
-
-    rc = ssh_list_append(session->opts.identity_non_exp, id);
-    if (rc == SSH_ERROR) {
-        goto err;
-    }
-
-#ifdef HAVE_ECC
-    id = strdup("%d/.ssh/id_ecdsa");
-    if (id == NULL) {
-        goto err;
-    }
-    rc = ssh_list_append(session->opts.identity_non_exp, id);
-    if (rc == SSH_ERROR) {
-        goto err;
-    }
-#endif
-
-    id = strdup("%d/.ssh/id_rsa");
-    if (id == NULL) {
-        goto err;
-    }
-    rc = ssh_list_append(session->opts.identity_non_exp, id);
-    if (rc == SSH_ERROR) {
-        goto err;
-    }
-
-#ifdef WITH_FIDO2
-    /* Add security key identities */
-    id = strdup("%d/.ssh/id_ed25519_sk");
-    if (id == NULL) {
-        goto err;
-    }
-    rc = ssh_list_append(session->opts.identity_non_exp, id);
-    if (rc == SSH_ERROR) {
-        goto err;
-    }
-
-#ifdef HAVE_ECC
-    id = strdup("%d/.ssh/id_ecdsa_sk");
-    if (id == NULL) {
-        goto err;
-    }
-    rc = ssh_list_append(session->opts.identity_non_exp, id);
-    if (rc == SSH_ERROR) {
-        goto err;
-    }
-#endif /* HAVE_ECC */
-#endif /* WITH_FIDO2 */
-
     /* Explicitly initialize states */
     session->session_state = SSH_SESSION_STATE_NONE;
     session->pending_call_state = SSH_PENDING_CALL_NONE;
@@ -235,7 +180,6 @@ ssh_session ssh_new(void)
     return session;
 
 err:
-    free(id);
     ssh_free(session);
     return NULL;
 }

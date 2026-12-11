@@ -114,12 +114,6 @@ int ssh_options_copy(ssh_session src, ssh_session *dest)
         }
     }
 
-    /* Remove the default identities */
-    for (id = ssh_list_pop_head(char *, new->opts.identity_non_exp);
-         id != NULL;
-         id = ssh_list_pop_head(char *, new->opts.identity_non_exp)) {
-        SAFE_FREE(id);
-    }
     /* Copy the new identities from the source list */
     list = new->opts.identity_non_exp;
     it = ssh_list_get_iterator(src->opts.identity_non_exp);
@@ -146,6 +140,11 @@ int ssh_options_copy(ssh_session src, ssh_session *dest)
         list = new->opts.identity;
         it = ssh_list_get_iterator(src->opts.identity);
     }
+    /*
+     * Once the source has applied its options, its identity list holds the
+     * default identities, so the copy must not add them again.
+     */
+    new->opts.exp_flags |= src->opts.exp_flags & SSH_OPT_EXP_FLAG_IDENTITY;
 
     list = new->opts.certificate_non_exp;
     it = ssh_list_get_iterator(src->opts.certificate_non_exp);
@@ -534,9 +533,13 @@ static enum ssh_config_opcode_e ssh_opt_type_to_opcode(enum ssh_options_e type)
  *                Add a new identity file (const char *, format string) to
  *                the identity list.\n
  *                \n
- *                By default id_rsa, id_ecdsa and id_ed25519 files are used.\n
+ *                By default id_rsa, id_ecdsa and id_ed25519 files in the
+ *                ssh directory are used.\n
  *                If libssh is built with FIDO2/U2F support, id_ecdsa_sk and\n
  *                id_ed25519_sk files are also used by default.\n
+ *                The default identity files are added to the end of the
+ *                list when the options are applied, normally by
+ *                ssh_connect().\n
  *                \n
  *                The identity used to authenticate with public key will be
  *                prepended to the list.
@@ -1710,15 +1713,20 @@ int ssh_options_get_port(ssh_session session, unsigned int* port_target) {
  *                Get the first identity file name (const char *).\n
  *                \n
  *                By default `id_rsa`, `id_ecdsa`, `id_ed25519`, `id_ecdsa_sk`
- *                and `id_ed25519_sk` (when SK support is built in) files are
- *                used.
+ *                and `id_ed25519_sk` (when SK support is built in) files in
+ *                the ssh directory are used. They are added to the list when
+ *                the options are applied, normally by ssh_connect(). Before
+ *                that, the list holds only the identity files that were
+ *                added, and SSH_ERROR is returned when there are none.
  *
  *              - SSH_OPTIONS_NEXT_IDENTITY:
  *                Get the next identity file name (const char *).\n
  *                \n
  *                Repeat calls to get all key paths. SSH_EOF is returned when
  *                the end of list is reached. Another call will start another
- *                iteration over the same list.
+ *                iteration over the same list. As with SSH_OPTIONS_IDENTITY,
+ *                the default identity files are in the list only once the
+ *                options are applied.
  *
  *              - SSH_OPTIONS_PROXYCOMMAND:
  *                Get the proxycommand necessary to log into the
@@ -2189,6 +2197,48 @@ out:
     return r;
 }
 
+/*
+ * Append the default identity files in the SSH directory to the expanded
+ * identities, after those that the application and the configuration added.
+ */
+static int ssh_options_add_default_identities(ssh_session session)
+{
+    static const char *const names[] = {
+        "id_ed25519",
+#ifdef HAVE_ECC
+        "id_ecdsa",
+#endif
+        "id_rsa",
+#ifdef WITH_FIDO2
+        "id_ed25519_sk",
+#ifdef HAVE_ECC
+        "id_ecdsa_sk",
+#endif /* HAVE_ECC */
+#endif /* WITH_FIDO2 */
+    };
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++) {
+        size_t len = strlen(session->opts.sshdir) + 1 + strlen(names[i]) + 1;
+        char *id = malloc(len);
+        int rc;
+
+        if (id == NULL) {
+            ssh_set_error_oom(session);
+            return -1;
+        }
+        snprintf(id, len, "%s/%s", session->opts.sshdir, names[i]);
+        rc = ssh_list_append(session->opts.identity, id);
+        if (rc != SSH_OK) {
+            free(id);
+            ssh_set_error_oom(session);
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
 int ssh_options_apply(ssh_session session)
 {
     char *tmp = NULL;
@@ -2307,6 +2357,12 @@ int ssh_options_apply(ssh_session session)
         }
         if (rc != SSH_OK) {
             free(tmp);
+            return -1;
+        }
+    }
+    if ((session->opts.exp_flags & SSH_OPT_EXP_FLAG_IDENTITY) == 0) {
+        rc = ssh_options_add_default_identities(session);
+        if (rc < 0) {
             return -1;
         }
     }
