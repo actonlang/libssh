@@ -514,3 +514,10 @@ LIBSSH_4_12_0    # Released
         ssh_userauth_gssapi_keyex;
 } LIBSSH_4_11_0;
 
+LIBSSH_AFTER_4_12_0
+{
+    global:
+        sftp_is_blocking;
+        sftp_is_pending;
+        sftp_set_blocking;
+} LIBSSH_4_12_0;

@@ -454,17 +454,68 @@ int sftp_get_error(sftp_session sftp) {
   return sftp->errnum;
 }
 
+int sftp_set_blocking(sftp_session sftp, int blocking)
+{
+    struct sftp_nonblocking_struct *nb = NULL;
+
+    if (sftp == NULL) {
+        return SSH_ERROR;
+    }
+
+    if (sftp->session->server) {
+        ssh_set_error(sftp->session,
+                      SSH_FATAL,
+                      "sftp_set_blocking() is only available for sftp client "
+                      "sessions");
+        sftp_set_error(sftp, SSH_FX_FAILURE);
+        return SSH_ERROR;
+    }
+
+    if (sftp->nonblocking == NULL) {
+        /* Blocking mode with the original code paths is the default */
+        if (blocking) {
+            return SSH_OK;
+        }
+
+        nb = sftp_nonblocking_new();
+        if (nb == NULL) {
+            ssh_set_error_oom(sftp->session);
+            sftp_set_error(sftp, SSH_FX_FAILURE);
+            return SSH_ERROR;
+        }
+        sftp->nonblocking = nb;
+    }
+
+    sftp->nonblocking->blocking = blocking ? 1 : 0;
+
+    return SSH_OK;
+}
+
+int sftp_is_blocking(sftp_session sftp)
+{
+    if (sftp == NULL || sftp->nonblocking == NULL) {
+        return 1;
+    }
+
+    return sftp->nonblocking->blocking;
+}
+
+int sftp_is_pending(sftp_session sftp)
+{
+    if (sftp == NULL || sftp->nonblocking == NULL) {
+        return 0;
+    }
+
+    return sftp->nonblocking->request.sent ? 1 : 0;
+}
+
 static sftp_limits_t sftp_limits_use_extension(sftp_session sftp);
 static sftp_limits_t sftp_limits_use_default(sftp_session sftp);
 
-/* Initialize the sftp session with the server. */
-int sftp_init(sftp_session sftp)
+/* Send the SSH_FXP_INIT packet */
+static int sftp_init_send(sftp_session sftp)
 {
-    sftp_packet packet = NULL;
     ssh_buffer buffer = NULL;
-    char *ext_name = NULL;
-    char *ext_data = NULL;
-    uint32_t version;
     int rc;
 
     buffer = ssh_buffer_new();
@@ -490,10 +541,16 @@ int sftp_init(sftp_session sftp)
 
     SSH_BUFFER_FREE(buffer);
 
-    packet = sftp_packet_read(sftp);
-    if (packet == NULL) {
-        return -1;
-    }
+    return 0;
+}
+
+/* Parse the SSH_FXP_VERSION packet: the version and the extensions */
+static int sftp_init_parse_version(sftp_session sftp, sftp_packet packet)
+{
+    char *ext_name = NULL;
+    char *ext_data = NULL;
+    uint32_t version;
+    int rc;
 
     if (packet->type != SSH_FXP_VERSION) {
         ssh_set_error(sftp->session, SSH_FATAL,
@@ -561,6 +618,188 @@ int sftp_init(sftp_session sftp)
     }
 
     sftp->version = sftp->server_version = (int)version;
+
+    return 0;
+}
+
+/* The ssh and sftp errors, saved while sftp_init() asks for the limits */
+struct sftp_saved_errors {
+    int ssh_code;
+    char *ssh_msg;
+    int sftp_code;
+};
+
+static void sftp_saved_errors_free(void *data)
+{
+    struct sftp_saved_errors *saved = data;
+
+    if (saved == NULL) {
+        return;
+    }
+
+    SAFE_FREE(saved->ssh_msg);
+    SAFE_FREE(saved);
+}
+
+static struct sftp_saved_errors *sftp_saved_errors_new(sftp_session sftp)
+{
+    struct sftp_saved_errors *saved = NULL;
+    const char *ssh_msg = NULL;
+
+    saved = calloc(1, sizeof(struct sftp_saved_errors));
+    if (saved == NULL) {
+        return NULL;
+    }
+
+    ssh_msg = ssh_get_error(sftp->session);
+    saved->ssh_msg = strdup(ssh_msg);
+    if (saved->ssh_msg == NULL) {
+        SAFE_FREE(saved);
+        return NULL;
+    }
+    saved->ssh_code = ssh_get_error_code(sftp->session);
+    saved->sftp_code = sftp_get_error(sftp);
+
+    return saved;
+}
+
+/* Stages of sftp_init() in non-blocking mode */
+enum sftp_init_stage {
+    SFTP_INIT_STAGE_VERSION = 1,
+    SFTP_INIT_STAGE_LIMITS,
+};
+
+/*
+ * sftp_init() in non-blocking mode.
+ *
+ * The same two round trips as in blocking mode (the version exchange, then
+ * the limits@openssh.com request if the server supports it), but each can
+ * return SSH_AGAIN. The stage of the request in progress says where to
+ * continue.
+ */
+static int sftp_init_nonblocking(sftp_session sftp)
+{
+    struct sftp_nonblocking_struct *nb = sftp->nonblocking;
+    struct sftp_saved_errors *saved = NULL;
+    sftp_limits_t limits = NULL;
+    int stage;
+    int rc;
+
+    /* sftp_init_send() does not go through sftp_request_id() */
+    if (nb->request.sent && nb->request.op != SFTP_REQUEST_INIT) {
+        ssh_set_error(sftp->session,
+                      SSH_REQUEST_DENIED,
+                      "Another sftp operation is in progress, call it again "
+                      "until it has finished");
+        sftp_set_error(sftp, SSH_FX_FAILURE);
+        return -1;
+    }
+
+    stage = sftp_request_stage(sftp, SFTP_REQUEST_INIT);
+    if (stage == 0) {
+        rc = sftp_init_send(sftp);
+        if (rc != 0) {
+            return -1;
+        }
+        sftp_request_mark_sent(sftp,
+                               SFTP_REQUEST_INIT,
+                               SFTP_INIT_STAGE_VERSION);
+        stage = SFTP_INIT_STAGE_VERSION;
+    }
+
+    if (stage == SFTP_INIT_STAGE_VERSION) {
+        rc = sftp_nonblocking_packet_read(sftp, nb->blocking);
+        if (rc == SSH_AGAIN) {
+            return SSH_AGAIN;
+        }
+        sftp_request_done(sftp);
+        if (rc != SSH_OK) {
+            return -1;
+        }
+
+        rc = sftp_init_parse_version(sftp, sftp->read_packet);
+        if (rc != 0) {
+            return -1;
+        }
+
+        rc = sftp_extension_supported(sftp, "limits@openssh.com", "1");
+        if (rc != 1) {
+            sftp->limits = sftp_limits_use_default(sftp);
+            if (sftp->limits == NULL) {
+                return -1;
+            }
+            return 0;
+        }
+
+        /* Restored if the limits request fails, as in blocking mode */
+        saved = sftp_saved_errors_new(sftp);
+        if (saved == NULL) {
+            ssh_set_error_oom(sftp->session);
+            sftp_set_error(sftp, SSH_FX_FAILURE);
+            return -1;
+        }
+        sftp_request_next_stage(sftp,
+                                SFTP_INIT_STAGE_LIMITS,
+                                saved,
+                                sftp_saved_errors_free);
+    }
+
+    limits = sftp_limits_use_extension(sftp);
+    if (limits == NULL && sftp_is_pending(sftp)) {
+        return SSH_AGAIN;
+    }
+
+    saved = sftp_request_take_data(sftp);
+    if (limits != NULL) {
+        sftp_saved_errors_free(saved);
+        sftp->limits = limits;
+        return 0;
+    }
+
+    /* fallback and use the default limits on failure */
+    SSH_LOG(SSH_LOG_TRACE,
+            "Failed to get the limits from a server claiming to "
+            "support the limits@openssh.com extension, falling back "
+            "and using the default limits");
+
+    if (saved != NULL) {
+        ssh_set_error(sftp->session, saved->ssh_code, "%s", saved->ssh_msg);
+        sftp_set_error(sftp, saved->sftp_code);
+        sftp_saved_errors_free(saved);
+    }
+
+    sftp->limits = sftp_limits_use_default(sftp);
+    if (sftp->limits == NULL) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/* Initialize the sftp session with the server. */
+int sftp_init(sftp_session sftp)
+{
+    sftp_packet packet = NULL;
+    int rc;
+
+    if (sftp->nonblocking != NULL) {
+        return sftp_init_nonblocking(sftp);
+    }
+
+    rc = sftp_init_send(sftp);
+    if (rc != 0) {
+        return -1;
+    }
+
+    packet = sftp_packet_read(sftp);
+    if (packet == NULL) {
+        return -1;
+    }
+
+    rc = sftp_init_parse_version(sftp, packet);
+    if (rc != 0) {
+        return -1;
+    }
 
     /* Set the limits */
     rc = sftp_extension_supported(sftp, "limits@openssh.com", "1");
@@ -726,7 +965,7 @@ sftp_dir sftp_opendir(sftp_session sftp, const char *path)
         return NULL;
     }
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_OPENDIR, NULL, &id);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -749,13 +988,13 @@ sftp_dir sftp_opendir(sftp_session sftp, const char *path)
         return NULL;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_OPENDIR, payload);
+    rc = sftp_request_send(sftp, id, SSH_FXP_OPENDIR, payload);
     SSH_BUFFER_FREE(payload);
     if (rc < 0) {
         return NULL;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -820,7 +1059,7 @@ sftp_attributes sftp_readdir(sftp_session sftp, sftp_dir dir)
     int rc;
 
     if (dir->buffer == NULL) {
-        rc = sftp_get_new_id(sftp, &id);
+        rc = sftp_request_id(sftp, SFTP_REQUEST_READDIR, dir, &id);
         if (rc != SSH_OK) {
             return NULL;
         }
@@ -843,7 +1082,7 @@ sftp_attributes sftp_readdir(sftp_session sftp, sftp_dir dir)
             return NULL;
         }
 
-        rc = sftp_packet_write(sftp, SSH_FXP_READDIR, payload);
+        rc = sftp_request_send(sftp, id, SSH_FXP_READDIR, payload);
         SSH_BUFFER_FREE(payload);
         if (rc < 0) {
             return NULL;
@@ -852,7 +1091,7 @@ sftp_attributes sftp_readdir(sftp_session sftp, sftp_dir dir)
         SSH_LOG(SSH_LOG_PACKET,
                 "Sent a ssh_fxp_readdir with id %" PRIu32, id);
 
-        rc = sftp_recv_response_msg(sftp, id, true, &msg);
+        rc = sftp_request_wait(sftp, id, true, &msg);
         if (rc != SSH_OK) {
             return NULL;
         }
@@ -945,7 +1184,10 @@ void sftp_attributes_free(sftp_attributes file){
   SAFE_FREE(file);
 }
 
-static int sftp_handle_close(sftp_session sftp, ssh_string handle)
+static int sftp_handle_close(sftp_session sftp,
+                             ssh_string handle,
+                             enum sftp_request_op op,
+                             const void *object)
 {
     sftp_status_message status;
     sftp_message msg = NULL;
@@ -953,7 +1195,7 @@ static int sftp_handle_close(sftp_session sftp, ssh_string handle)
     uint32_t id;
     int rc;
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, op, object, &id);
     if (rc != SSH_OK) {
         return -1;
     }
@@ -976,13 +1218,16 @@ static int sftp_handle_close(sftp_session sftp, ssh_string handle)
         return -1;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_CLOSE, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_CLOSE, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return -1;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
+    if (rc == SSH_AGAIN) {
+        return SSH_AGAIN;
+    }
     if (rc != SSH_OK) {
         return -1;
     }
@@ -1025,11 +1270,18 @@ int sftp_close(sftp_file file){
       return err;
   }
 
-  SAFE_FREE(file->name);
   if (file->handle){
-    err = sftp_handle_close(file->sftp,file->handle);
+    err = sftp_handle_close(file->sftp,
+                            file->handle,
+                            SFTP_REQUEST_CLOSE,
+                            file);
+    if (err == SSH_AGAIN) {
+      /* Non-blocking mode: the file stays valid until the close finishes */
+      return SSH_AGAIN;
+    }
     SSH_STRING_FREE(file->handle);
   }
+  SAFE_FREE(file->name);
   /* FIXME: check server response and implement errno */
   SAFE_FREE(file);
 
@@ -1040,16 +1292,144 @@ int sftp_close(sftp_file file){
 int sftp_closedir(sftp_dir dir){
   int err = SSH_NO_ERROR;
 
-  SAFE_FREE(dir->name);
   if (dir->handle) {
-    err = sftp_handle_close(dir->sftp, dir->handle);
+    err = sftp_handle_close(dir->sftp,
+                            dir->handle,
+                            SFTP_REQUEST_CLOSEDIR,
+                            dir);
+    if (err == SSH_AGAIN) {
+      /* Non-blocking mode: the dir stays valid until the close finishes */
+      return SSH_AGAIN;
+    }
     SSH_STRING_FREE(dir->handle);
   }
+  SAFE_FREE(dir->name);
   /* FIXME: check server response and implement errno */
   SSH_BUFFER_FREE(dir->buffer);
   SAFE_FREE(dir);
 
   return err;
+}
+
+static sftp_attributes sftp_xstat(sftp_session sftp,
+                                  const char *path,
+                                  int param,
+                                  enum sftp_request_op op);
+
+/* Stages of sftp_open() with O_APPEND in non-blocking mode */
+enum sftp_open_stage {
+    SFTP_OPEN_STAGE_STAT = 1,
+    SFTP_OPEN_STAGE_CLOSE,
+};
+
+/* The file opened by sftp_open() while its size or its closing is pending */
+struct sftp_open_data {
+    sftp_file handle;
+    /* The server did not report the size: the open fails after the close */
+    bool unknown_size;
+};
+
+static void sftp_open_data_free(void *data)
+{
+    struct sftp_open_data *open_data = data;
+
+    if (open_data == NULL) {
+        return;
+    }
+
+    /* Only reached if the operation is abandoned: the handle is not closed */
+    if (open_data->handle != NULL) {
+        SSH_STRING_FREE(open_data->handle->handle);
+        SAFE_FREE(open_data->handle->name);
+        SAFE_FREE(open_data->handle);
+    }
+    SAFE_FREE(open_data);
+}
+
+/*
+ * The end of sftp_open() with O_APPEND in non-blocking mode.
+ *
+ * In blocking mode, sftp_open() calls sftp_stat() to get the size of the
+ * file, and sftp_close() if that fails. Here, each of these requests can
+ * return SSH_AGAIN, so the opened file is kept in the request data, and the
+ * stage says which request is in progress.
+ */
+static sftp_file sftp_open_append_nonblocking(sftp_session sftp,
+                                              const char *file,
+                                              int stage)
+{
+    struct sftp_open_data *open_data = NULL;
+    sftp_attributes stat_data = NULL;
+    sftp_file handle = NULL;
+    int rc;
+
+    if (stage == SFTP_OPEN_STAGE_STAT) {
+        stat_data = sftp_xstat(sftp, file, SSH_FXP_STAT, SFTP_REQUEST_OPEN);
+        if (stat_data == NULL && sftp_is_pending(sftp)) {
+            return NULL;
+        }
+
+        open_data = sftp_request_take_data(sftp);
+        if (open_data == NULL) {
+            sftp_attributes_free(stat_data);
+            ssh_set_error(sftp->session,
+                          SSH_FATAL,
+                          "Lost the file opened in append mode");
+            sftp_set_error(sftp, SSH_FX_FAILURE);
+            return NULL;
+        }
+
+        if (stat_data != NULL) {
+            if ((stat_data->flags & SSH_FILEXFER_ATTR_SIZE) ==
+                SSH_FILEXFER_ATTR_SIZE) {
+                handle = open_data->handle;
+                handle->offset = stat_data->size;
+                open_data->handle = NULL;
+                sftp_attributes_free(stat_data);
+                sftp_open_data_free(open_data);
+                return handle;
+            }
+
+            ssh_set_error(sftp->session,
+                          SSH_FATAL,
+                          "Cannot open in append mode. Unknown file size.");
+            sftp_attributes_free(stat_data);
+            open_data->unknown_size = true;
+        }
+
+        /* Close the file again, the request owns open_data from now on */
+        sftp_request_next_stage(sftp,
+                                SFTP_OPEN_STAGE_CLOSE,
+                                open_data,
+                                sftp_open_data_free);
+    } else {
+        open_data = sftp_request_data(sftp);
+    }
+
+    if (open_data == NULL) {
+        ssh_set_error(sftp->session,
+                      SSH_FATAL,
+                      "Lost the file opened in append mode");
+        sftp_set_error(sftp, SSH_FX_FAILURE);
+        return NULL;
+    }
+
+    rc = sftp_handle_close(sftp,
+                           open_data->handle->handle,
+                           SFTP_REQUEST_OPEN,
+                           NULL);
+    if (rc == SSH_AGAIN) {
+        return NULL;
+    }
+
+    /* As in blocking mode, the result of the close is ignored */
+    open_data = sftp_request_take_data(sftp);
+    if (open_data != NULL && open_data->unknown_size) {
+        sftp_set_error(sftp, SSH_FX_FAILURE);
+    }
+    sftp_open_data_free(open_data);
+
+    return NULL;
 }
 
 /* Open a file on the server. */
@@ -1064,11 +1444,19 @@ sftp_file sftp_open(sftp_session sftp,
     sftp_file handle;
     ssh_buffer buffer = NULL;
     sftp_attributes stat_data;
+    struct sftp_open_data *open_data = NULL;
     uint32_t sftp_flags = 0;
     uint32_t id;
+    int stage;
     int rc;
 
-    rc = sftp_get_new_id(sftp, &id);
+    /* Non-blocking mode: O_APPEND needs a second request */
+    stage = sftp_request_stage(sftp, SFTP_REQUEST_OPEN);
+    if (stage != 0) {
+        return sftp_open_append_nonblocking(sftp, file, stage);
+    }
+
+    rc = sftp_request_id(sftp, SFTP_REQUEST_OPEN, NULL, &id);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -1122,13 +1510,13 @@ sftp_file sftp_open(sftp_session sftp,
         return NULL;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_OPEN, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_OPEN, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return NULL;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -1152,6 +1540,25 @@ sftp_file sftp_open(sftp_session sftp,
             return NULL;
         }
         sftp_message_free(msg);
+        if ((flags & O_APPEND) == O_APPEND && sftp->nonblocking != NULL) {
+            open_data = calloc(1, sizeof(struct sftp_open_data));
+            if (open_data == NULL) {
+                ssh_set_error_oom(sftp->session);
+                sftp_set_error(sftp, SSH_FX_FAILURE);
+                SSH_STRING_FREE(handle->handle);
+                SAFE_FREE(handle->name);
+                SAFE_FREE(handle);
+                return NULL;
+            }
+            open_data->handle = handle;
+            sftp_request_next_stage(sftp,
+                                    SFTP_OPEN_STAGE_STAT,
+                                    open_data,
+                                    sftp_open_data_free);
+            return sftp_open_append_nonblocking(sftp,
+                                                file,
+                                                SFTP_OPEN_STAGE_STAT);
+        }
         if ((flags & O_APPEND) == O_APPEND) {
             stat_data = sftp_stat(sftp, file);
             if (stat_data == NULL) {
@@ -1226,7 +1633,7 @@ sftp_read(sftp_file handle, void *buf, size_t count)
      */
     read_len = (uint32_t)MIN(sftp->limits->max_read_length, count);
 
-    rc = sftp_get_new_id(handle->sftp, &id);
+    rc = sftp_request_id(handle->sftp, SFTP_REQUEST_READ, handle, &id);
     if (rc != SSH_OK) {
         return -1;
     }
@@ -1249,15 +1656,23 @@ sftp_read(sftp_file handle, void *buf, size_t count)
         sftp_set_error(sftp, SSH_FX_FAILURE);
         return -1;
     }
-    if (sftp_packet_write(handle->sftp, SSH_FXP_READ, buffer) < 0) {
+    if (sftp_request_send(handle->sftp, id, SSH_FXP_READ, buffer) < 0) {
         SSH_BUFFER_FREE(buffer);
         return -1;
     }
     SSH_BUFFER_FREE(buffer);
 
-    rc = sftp_recv_response_msg(handle->sftp, id, !handle->nonblocking, &msg);
+    rc = sftp_request_wait(handle->sftp, id, !handle->nonblocking, &msg);
     if (rc == SSH_ERROR) {
         return -1;
+    }
+
+    if (rc == SSH_AGAIN && sftp->nonblocking != NULL) {
+        /*
+         * The request stays pending: call sftp_read() again to get its
+         * reply.
+         */
+        return SSH_AGAIN;
     }
 
     if (rc == SSH_AGAIN) {
@@ -1460,6 +1875,7 @@ sftp_write(sftp_file file, const void *buf, size_t count)
     uint32_t id, write_len;
     ssize_t len;
     size_t packetlen;
+    bool sent;
     int rc;
 
     if (file == NULL) {
@@ -1467,15 +1883,8 @@ sftp_write(sftp_file file, const void *buf, size_t count)
     }
     sftp = file->sftp;
 
-    rc = sftp_get_new_id(file->sftp, &id);
+    rc = sftp_request_id(file->sftp, SFTP_REQUEST_WRITE, file, &id);
     if (rc != SSH_OK) {
-        return -1;
-    }
-
-    buffer = ssh_buffer_new();
-    if (buffer == NULL) {
-        ssh_set_error_oom(sftp->session);
-        sftp_set_error(sftp, SSH_FX_FAILURE);
         return -1;
     }
 
@@ -1492,31 +1901,45 @@ sftp_write(sftp_file file, const void *buf, size_t count)
      */
     write_len = (uint32_t)MIN(sftp->limits->max_write_length, count);
 
-    rc = ssh_buffer_pack(buffer,
-                         "dSqdP",
-                         id,
-                         file->handle,
-                         file->offset,
-                         write_len, /* len of datastring */
-                         (size_t)write_len,
-                         buf);
-    if (rc != SSH_OK) {
-        ssh_set_error_oom(sftp->session);
+    /* Non-blocking mode: do not copy the data again if it was sent before */
+    sent = sftp_request_is_sent(sftp, id);
+    if (!sent) {
+        buffer = ssh_buffer_new();
+        if (buffer == NULL) {
+            ssh_set_error_oom(sftp->session);
+            sftp_set_error(sftp, SSH_FX_FAILURE);
+            return -1;
+        }
+
+        rc = ssh_buffer_pack(buffer,
+                             "dSqdP",
+                             id,
+                             file->handle,
+                             file->offset,
+                             write_len, /* len of datastring */
+                             (size_t)write_len,
+                             buf);
+        if (rc != SSH_OK) {
+            ssh_set_error_oom(sftp->session);
+            SSH_BUFFER_FREE(buffer);
+            sftp_set_error(sftp, SSH_FX_FAILURE);
+            return -1;
+        }
+        len = sftp_request_send(file->sftp, id, SSH_FXP_WRITE, buffer);
+        packetlen = ssh_buffer_get_len(buffer);
         SSH_BUFFER_FREE(buffer);
-        sftp_set_error(sftp, SSH_FX_FAILURE);
-        return -1;
-    }
-    len = sftp_packet_write(file->sftp, SSH_FXP_WRITE, buffer);
-    packetlen = ssh_buffer_get_len(buffer);
-    SSH_BUFFER_FREE(buffer);
-    if (len < 0) {
-        return -1;
-    } else if ((size_t)len != packetlen) {
-        SSH_LOG(SSH_LOG_PACKET, "Could not write as much data as expected");
+        if (len < 0) {
+            return -1;
+        } else if ((size_t)len != packetlen) {
+            SSH_LOG(SSH_LOG_PACKET, "Could not write as much data as expected");
+        }
     }
 
     /* Wait for the response in blocking mode */
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
+    if (rc == SSH_AGAIN) {
+        return SSH_AGAIN;
+    }
     if (rc != SSH_OK) {
         return -1;
     }
@@ -1607,7 +2030,7 @@ int sftp_unlink(sftp_session sftp, const char *file) {
   uint32_t id;
   int rc;
 
-  rc = sftp_get_new_id(sftp, &id);
+  rc = sftp_request_id(sftp, SFTP_REQUEST_UNLINK, NULL, &id);
   if (rc != SSH_OK) {
     return -1;
   }
@@ -1630,13 +2053,16 @@ int sftp_unlink(sftp_session sftp, const char *file) {
     return -1;
   }
 
-  if (sftp_packet_write(sftp, SSH_FXP_REMOVE, buffer) < 0) {
+  if (sftp_request_send(sftp, id, SSH_FXP_REMOVE, buffer) < 0) {
     SSH_BUFFER_FREE(buffer);
     return -1;
   }
   SSH_BUFFER_FREE(buffer);
 
-  rc = sftp_recv_response_msg(sftp, id, true, &msg);
+  rc = sftp_request_wait(sftp, id, true, &msg);
+  if (rc == SSH_AGAIN) {
+      return SSH_AGAIN;
+  }
   if (rc != SSH_OK) {
       return -1;
   }
@@ -1683,7 +2109,7 @@ int sftp_rmdir(sftp_session sftp, const char *directory) {
   uint32_t id;
   int rc;
 
-  rc = sftp_get_new_id(sftp, &id);
+  rc = sftp_request_id(sftp, SFTP_REQUEST_RMDIR, NULL, &id);
   if (rc != SSH_OK) {
     return -1;
   }
@@ -1705,13 +2131,16 @@ int sftp_rmdir(sftp_session sftp, const char *directory) {
     sftp_set_error(sftp, SSH_FX_FAILURE);
     return -1;
   }
-  if (sftp_packet_write(sftp, SSH_FXP_RMDIR, buffer) < 0) {
+  if (sftp_request_send(sftp, id, SSH_FXP_RMDIR, buffer) < 0) {
     SSH_BUFFER_FREE(buffer);
     return -1;
   }
   SSH_BUFFER_FREE(buffer);
 
-  rc = sftp_recv_response_msg(sftp, id, true, &msg);
+  rc = sftp_request_wait(sftp, id, true, &msg);
+  if (rc == SSH_AGAIN) {
+      return SSH_AGAIN;
+  }
   if (rc != SSH_OK) {
       return -1;
   }
@@ -1747,6 +2176,48 @@ int sftp_rmdir(sftp_session sftp, const char *directory) {
 }
 
 /* Code written by Nick */
+/* Stage of sftp_mkdir() in non-blocking mode */
+#define SFTP_MKDIR_STAGE_LSTAT 1
+
+static void sftp_mkdir_status_free(void *data)
+{
+    status_msg_free(data);
+}
+
+/*
+ * The end of a failed sftp_mkdir() in non-blocking mode.
+ *
+ * In blocking mode, sftp_mkdir() calls sftp_lstat() to tell whether the
+ * directory exists already. Here, the lstat request can return SSH_AGAIN, so
+ * the status of the mkdir request is kept in the request data until it is
+ * done.
+ */
+static int sftp_mkdir_lstat_nonblocking(sftp_session sftp,
+                                        const char *directory)
+{
+    sftp_status_message status = NULL;
+    sftp_attributes errno_attr = NULL;
+
+    errno_attr = sftp_xstat(sftp, directory, SSH_FXP_LSTAT, SFTP_REQUEST_MKDIR);
+    if (errno_attr == NULL && sftp_is_pending(sftp)) {
+        return SSH_AGAIN;
+    }
+
+    status = sftp_request_take_data(sftp);
+    if (errno_attr != NULL) {
+        sftp_attributes_free(errno_attr);
+        sftp_set_error(sftp, SSH_FX_FILE_ALREADY_EXISTS);
+    }
+
+    if (status != NULL) {
+        ssh_set_error(sftp->session, SSH_REQUEST_DENIED,
+                      "SFTP server: %s", status->errormsg);
+        status_msg_free(status);
+    }
+
+    return -1;
+}
+
 int sftp_mkdir(sftp_session sftp, const char *directory, mode_t mode)
 {
     sftp_status_message status = NULL;
@@ -1755,9 +2226,15 @@ int sftp_mkdir(sftp_session sftp, const char *directory, mode_t mode)
     struct sftp_attributes_struct attr;
     ssh_buffer buffer;
     uint32_t id;
+    int stage;
     int rc;
 
-    rc = sftp_get_new_id(sftp, &id);
+    stage = sftp_request_stage(sftp, SFTP_REQUEST_MKDIR);
+    if (stage == SFTP_MKDIR_STAGE_LSTAT) {
+        return sftp_mkdir_lstat_nonblocking(sftp, directory);
+    }
+
+    rc = sftp_request_id(sftp, SFTP_REQUEST_MKDIR, NULL, &id);
     if (rc != SSH_OK) {
         return -1;
     }
@@ -1792,13 +2269,16 @@ int sftp_mkdir(sftp_session sftp, const char *directory, mode_t mode)
         return -1;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_MKDIR, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_MKDIR, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return -1;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
+    if (rc == SSH_AGAIN) {
+        return SSH_AGAIN;
+    }
     if (rc != SSH_OK) {
         return -1;
     }
@@ -1818,6 +2298,13 @@ int sftp_mkdir(sftp_session sftp, const char *directory, mode_t mode)
                  * To be POSIX conform and to be able to map it to EEXIST a stat
                  * call is needed here.
                  */
+                if (sftp->nonblocking != NULL) {
+                    sftp_request_next_stage(sftp,
+                                            SFTP_MKDIR_STAGE_LSTAT,
+                                            status,
+                                            sftp_mkdir_status_free);
+                    return sftp_mkdir_lstat_nonblocking(sftp, directory);
+                }
                 errno_attr = sftp_lstat(sftp, directory);
                 if (errno_attr != NULL) {
                     SAFE_FREE(errno_attr);
@@ -1860,7 +2347,7 @@ int sftp_rename(sftp_session sftp, const char *original, const char *newname)
     int request_type;
     int rc;
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_RENAME, NULL, &id);
     if (rc != SSH_OK) {
         return -1;
     }
@@ -1917,13 +2404,16 @@ int sftp_rename(sftp_session sftp, const char *original, const char *newname)
         request_type = SSH_FXP_RENAME;
     }
 
-    rc = sftp_packet_write(sftp, request_type, buffer);
+    rc = sftp_request_send(sftp, id, request_type, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return -1;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
+    if (rc == SSH_AGAIN) {
+        return SSH_AGAIN;
+    }
     if (rc != SSH_OK) {
         return -1;
     }
@@ -1976,7 +2466,7 @@ int sftp_setstat(sftp_session sftp, const char *file, sftp_attributes attr)
         return -1;
     }
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_SETSTAT, NULL, &id);
     if (rc != SSH_OK) {
         return -1;
     }
@@ -2007,13 +2497,16 @@ int sftp_setstat(sftp_session sftp, const char *file, sftp_attributes attr)
         return -1;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_SETSTAT, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_SETSTAT, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return -1;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
+    if (rc == SSH_AGAIN) {
+        return SSH_AGAIN;
+    }
     if (rc != SSH_OK) {
         return -1;
     }
@@ -2065,7 +2558,7 @@ sftp_lsetstat(sftp_session sftp, const char *file, sftp_attributes attr)
         return -1;
     }
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_LSETSTAT, NULL, &id);
     if (rc != SSH_OK) {
         return -1;
     }
@@ -2093,13 +2586,16 @@ sftp_lsetstat(sftp_session sftp, const char *file, sftp_attributes attr)
         return -1;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_EXTENDED, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_EXTENDED, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return -1;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
+    if (rc == SSH_AGAIN) {
+        return SSH_AGAIN;
+    }
     if (rc != SSH_OK) {
         return -1;
     }
@@ -2198,7 +2694,7 @@ int sftp_symlink(sftp_session sftp, const char *target, const char *dest)
     return -1;
   }
 
-  rc = sftp_get_new_id(sftp, &id);
+  rc = sftp_request_id(sftp, SFTP_REQUEST_SYMLINK, NULL, &id);
   if (rc != SSH_OK) {
     return -1;
   }
@@ -2234,13 +2730,16 @@ int sftp_symlink(sftp_session sftp, const char *target, const char *dest)
       return -1;
   }
 
-  if (sftp_packet_write(sftp, SSH_FXP_SYMLINK, buffer) < 0) {
+  if (sftp_request_send(sftp, id, SSH_FXP_SYMLINK, buffer) < 0) {
     SSH_BUFFER_FREE(buffer);
     return -1;
   }
   SSH_BUFFER_FREE(buffer);
 
-  rc = sftp_recv_response_msg(sftp, id, true, &msg);
+  rc = sftp_request_wait(sftp, id, true, &msg);
+  if (rc == SSH_AGAIN) {
+      return SSH_AGAIN;
+  }
   if (rc != SSH_OK) {
       return -1;
   }
@@ -2301,7 +2800,7 @@ char *sftp_readlink(sftp_session sftp, const char *path)
         return NULL;
     }
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_READLINK, NULL, &id);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -2324,13 +2823,13 @@ char *sftp_readlink(sftp_session sftp, const char *path)
         return NULL;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_READLINK, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_READLINK, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return NULL;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -2392,7 +2891,7 @@ int sftp_hardlink(sftp_session sftp, const char *oldpath, const char *newpath)
         return -1;
     }
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_HARDLINK, NULL, &id);
     if (rc != SSH_OK) {
         return -1;
     }
@@ -2417,13 +2916,16 @@ int sftp_hardlink(sftp_session sftp, const char *oldpath, const char *newpath)
         return -1;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_EXTENDED, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_EXTENDED, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return -1;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
+    if (rc == SSH_AGAIN) {
+        return SSH_AGAIN;
+    }
     if (rc != SSH_OK) {
         return -1;
     }
@@ -2517,7 +3019,7 @@ sftp_statvfs_t sftp_statvfs(sftp_session sftp, const char *path)
         return NULL;
     }
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_STATVFS, NULL, &id);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -2541,13 +3043,13 @@ sftp_statvfs_t sftp_statvfs(sftp_session sftp, const char *path)
         return NULL;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_EXTENDED, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_EXTENDED, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return NULL;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -2593,7 +3095,7 @@ int sftp_fsync(sftp_file file)
     }
     sftp = file->sftp;
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_FSYNC, file, &id);
     if (rc != SSH_OK) {
         return -1;
     }
@@ -2616,13 +3118,16 @@ int sftp_fsync(sftp_file file)
         goto done;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_EXTENDED, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_EXTENDED, buffer);
     if (rc < 0) {
         ssh_set_error_oom(sftp->session);
         goto done;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
+    if (rc == SSH_AGAIN) {
+        goto done;
+    }
     if (rc != SSH_OK) {
         return -1;
     }
@@ -2691,7 +3196,7 @@ sftp_statvfs_t sftp_fstatvfs(sftp_file file)
     }
     sftp = file->sftp;
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_FSTATVFS, file, &id);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -2715,14 +3220,14 @@ sftp_statvfs_t sftp_fstatvfs(sftp_file file)
         return NULL;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_EXTENDED, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_EXTENDED, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return NULL;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
-    if (rc == -1) {
+    rc = sftp_request_wait(sftp, id, true, &msg);
+    if (rc != SSH_OK) {
         return NULL;
     }
 
@@ -2811,7 +3316,7 @@ static sftp_limits_t sftp_limits_use_extension(sftp_session sftp)
     if (sftp == NULL)
         return NULL;
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_INIT, NULL, &id);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -2834,13 +3339,13 @@ static sftp_limits_t sftp_limits_use_extension(sftp_session sftp)
         return NULL;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_EXTENDED, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_EXTENDED, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return NULL;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -2962,7 +3467,7 @@ char *sftp_canonicalize_path(sftp_session sftp, const char *path)
         return NULL;
     }
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_CANONICALIZE_PATH, NULL, &id);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -2985,14 +3490,14 @@ char *sftp_canonicalize_path(sftp_session sftp, const char *path)
         return NULL;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_REALPATH, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_REALPATH, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return NULL;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
-    if (rc == -1) {
+    rc = sftp_request_wait(sftp, id, true, &msg);
+    if (rc != SSH_OK) {
         return NULL;
     }
 
@@ -3036,7 +3541,8 @@ char *sftp_canonicalize_path(sftp_session sftp, const char *path)
 
 static sftp_attributes sftp_xstat(sftp_session sftp,
                                   const char *path,
-                                  int param)
+                                  int param,
+                                  enum sftp_request_op op)
 {
     sftp_status_message status = NULL;
     sftp_message msg = NULL;
@@ -3054,7 +3560,7 @@ static sftp_attributes sftp_xstat(sftp_session sftp,
         return NULL;
     }
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, op, NULL, &id);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -3077,13 +3583,13 @@ static sftp_attributes sftp_xstat(sftp_session sftp,
         return NULL;
     }
 
-    rc = sftp_packet_write(sftp, param, buffer);
+    rc = sftp_request_send(sftp, id, param, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return NULL;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -3114,11 +3620,11 @@ static sftp_attributes sftp_xstat(sftp_session sftp,
 }
 
 sftp_attributes sftp_stat(sftp_session session, const char *path) {
-  return sftp_xstat(session, path, SSH_FXP_STAT);
+  return sftp_xstat(session, path, SSH_FXP_STAT, SFTP_REQUEST_STAT);
 }
 
 sftp_attributes sftp_lstat(sftp_session session, const char *path) {
-  return sftp_xstat(session, path, SSH_FXP_LSTAT);
+  return sftp_xstat(session, path, SSH_FXP_LSTAT, SFTP_REQUEST_LSTAT);
 }
 
 sftp_attributes sftp_fstat(sftp_file file)
@@ -3133,7 +3639,7 @@ sftp_attributes sftp_fstat(sftp_file file)
         return NULL;
     }
 
-    rc = sftp_get_new_id(file->sftp, &id);
+    rc = sftp_request_id(file->sftp, SFTP_REQUEST_FSTAT, file, &id);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -3156,13 +3662,13 @@ sftp_attributes sftp_fstat(sftp_file file)
         return NULL;
     }
 
-    rc = sftp_packet_write(file->sftp, SSH_FXP_FSTAT, buffer);
+    rc = sftp_request_send(file->sftp, id, SSH_FXP_FSTAT, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return NULL;
     }
 
-    rc = sftp_recv_response_msg(file->sftp, id, true, &msg);
+    rc = sftp_request_wait(file->sftp, id, true, &msg);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -3213,7 +3719,7 @@ char *sftp_expand_path(sftp_session sftp, const char *path)
         return NULL;
     }
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_EXPAND_PATH, NULL, &id);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -3237,13 +3743,13 @@ char *sftp_expand_path(sftp_session sftp, const char *path)
         return NULL;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_EXTENDED, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_EXTENDED, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return NULL;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -3300,7 +3806,7 @@ sftp_home_directory(sftp_session sftp, const char *username)
         return NULL;
     }
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_HOME_DIRECTORY, NULL, &id);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -3324,13 +3830,13 @@ sftp_home_directory(sftp_session sftp, const char *username)
         return NULL;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_EXTENDED, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_EXTENDED, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return NULL;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
     if (rc != SSH_OK) {
         return NULL;
     }
@@ -3531,7 +4037,7 @@ int sftp_get_users_groups_by_id(sftp_session sftp,
         return -1;
     }
 
-    rc = sftp_get_new_id(sftp, &id);
+    rc = sftp_request_id(sftp, SFTP_REQUEST_USERS_GROUPS_BY_ID, NULL, &id);
     if (rc != SSH_OK) {
         return -1;
     }
@@ -3569,13 +4075,16 @@ int sftp_get_users_groups_by_id(sftp_session sftp,
         return -1;
     }
 
-    rc = sftp_packet_write(sftp, SSH_FXP_EXTENDED, buffer);
+    rc = sftp_request_send(sftp, id, SSH_FXP_EXTENDED, buffer);
     SSH_BUFFER_FREE(buffer);
     if (rc < 0) {
         return -1;
     }
 
-    rc = sftp_recv_response_msg(sftp, id, true, &msg);
+    rc = sftp_request_wait(sftp, id, true, &msg);
+    if (rc == SSH_AGAIN) {
+        return SSH_AGAIN;
+    }
     if (rc != SSH_OK) {
         return -1;
     }

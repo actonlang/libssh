@@ -300,10 +300,97 @@ LIBSSH_API void sftp_free(sftp_session sftp);
  * @param sftp          The sftp session to initialize.
  *
  * @return              0 on success, < 0 on error with ssh error set.
+ *                      `SSH_AGAIN` in non-blocking mode if the initialization
+ *                      has not finished yet: call sftp_init() again.
  *
  * @see sftp_new()
+ * @see sftp_set_blocking()
  */
 LIBSSH_API int sftp_init(sftp_session sftp);
+
+/**
+ * @brief Set the sftp session to blocking or non-blocking mode.
+ *
+ * An sftp session is in blocking mode by default: every sftp function waits
+ * for the reply of the server before it returns. In non-blocking mode a
+ * function that would have to wait returns instead:
+ *
+ * - Functions returning an integer return `SSH_AGAIN`.
+ * - Functions returning a pointer return `NULL`, and sftp_is_pending()
+ *   returns 1.
+ *
+ * The caller then calls the same function again, with the same arguments,
+ * until it returns something else. The later calls continue the request sent
+ * by the first one and do not compare their arguments with it. sftp_close()
+ * and sftp_closedir() keep the handle valid while they return `SSH_AGAIN`.
+ *
+ * Only one such operation can be in progress at a time per sftp session.
+ * Calling another function that needs a reply from the server fails, with
+ * ssh_get_error_code() returning `SSH_REQUEST_DENIED`, until the pending one
+ * has finished; sftp_is_pending() keeps returning 1 for the pending one. The
+ * sftp_aio functions are not affected by this limit and can be used to keep
+ * several reads and writes in flight.
+ *
+ * In non-blocking mode the requests are queued when the channel window of the
+ * server is full and sent once the server opens the window, and replies may
+ * arrive in pieces. No data is lost in either case.
+ *
+ * For a fully non-blocking program, also set the SSH session to non-blocking
+ * mode with ssh_set_blocking(). With a blocking SSH session, the sftp
+ * functions still return instead of waiting for replies, but sending a
+ * request may wait for the network.
+ *
+ * The SSH session must be in blocking mode for sftp_new(). To set up an sftp
+ * session without blocking, open the channel with ssh_channel_open_session()
+ * and ssh_channel_request_sftp() in non-blocking mode, then call
+ * sftp_new_channel(), sftp_set_blocking() and sftp_init().
+ *
+ * Switching back to blocking mode with sftp_set_blocking(sftp, 1) is
+ * possible at any time; an operation that is in progress is then finished
+ * by the next call of the same function.
+ *
+ * This function is only available for sftp client sessions.
+ *
+ * @param sftp          The sftp session to change.
+ *
+ * @param blocking      Zero for non-blocking mode, nonzero for blocking mode.
+ *
+ * @return              `SSH_OK` on success, `SSH_ERROR` on error.
+ *
+ * @see sftp_is_blocking()
+ * @see sftp_is_pending()
+ * @see ssh_set_blocking()
+ */
+LIBSSH_API int sftp_set_blocking(sftp_session sftp, int blocking);
+
+/**
+ * @brief Check whether an sftp session is in blocking mode.
+ *
+ * @param sftp          The sftp session to check.
+ *
+ * @return              1 if the session is in blocking mode, 0 if it is in
+ *                      non-blocking mode.
+ *
+ * @see sftp_set_blocking()
+ */
+LIBSSH_API int sftp_is_blocking(sftp_session sftp);
+
+/**
+ * @brief Check whether an sftp operation is waiting to be continued.
+ *
+ * In non-blocking mode a function that returns a pointer returns `NULL` both
+ * on error and when it has to wait for the server. Use this function after
+ * such a `NULL` to tell the two apart: if it returns 1, call the same function
+ * again with the same arguments; if it returns 0, the function failed.
+ *
+ * @param sftp          The sftp session to check.
+ *
+ * @return              1 if an operation started in non-blocking mode has not
+ *                      finished yet, 0 otherwise.
+ *
+ * @see sftp_set_blocking()
+ */
+LIBSSH_API int sftp_is_pending(sftp_session sftp);
 
 /**
  * @brief Get the last sftp error.
@@ -469,6 +556,8 @@ LIBSSH_API void sftp_attributes_free(sftp_attributes file);
  * @param dir           The sftp directory handle to close.
  *
  * @return              Returns SSH_NO_ERROR or SSH_ERROR if an error occurred.
+ *                      `SSH_AGAIN` in non-blocking mode, see
+ *                      sftp_set_blocking(); the dir stays valid until then.
  */
 LIBSSH_API int sftp_closedir(sftp_dir dir);
 
@@ -478,6 +567,8 @@ LIBSSH_API int sftp_closedir(sftp_dir dir);
  * @param file          The open sftp file handle to close.
  *
  * @return              Returns SSH_NO_ERROR or SSH_ERROR if an error occurred.
+ *                      `SSH_AGAIN` in non-blocking mode, see
+ *                      sftp_set_blocking(); the file stays valid until then.
  *
  * @see                 sftp_open()
  */
@@ -517,6 +608,11 @@ LIBSSH_API sftp_file sftp_open(sftp_session session, const char *file, int acces
 /**
  * @brief Make the sftp communication for this file handle non blocking.
  *
+ * Without sftp_set_blocking(), a read that would have to wait returns 0, and
+ * its reply is never collected. Prefer sftp_set_blocking() for non-blocking
+ * reads: there sftp_read() returns `SSH_AGAIN` and continues the same
+ * request when called again.
+ *
  * @param[in]  handle   The file handle to set non blocking.
  */
 LIBSSH_API void sftp_file_set_nonblocking(sftp_file handle);
@@ -544,6 +640,11 @@ LIBSSH_API void sftp_file_set_blocking(sftp_file handle);
  *
  * @return              Number of bytes read, < 0 on error with ssh and sftp
  *                      error set.
+ *                      `SSH_AGAIN` if the sftp session is in non-blocking mode
+ *                      (see sftp_set_blocking()), or the file was set to
+ *                      non-blocking with sftp_file_set_nonblocking() after
+ *                      sftp_set_blocking() was called, and the data has not
+ *                      arrived yet: call sftp_read() again.
  *
  * @see sftp_get_error()
  */

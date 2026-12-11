@@ -305,6 +305,127 @@ issued request.
 We call read/write operations performed in the manner described above as
 "asynchronous" read/write operations on a remote file.
 
+@subsection sftp_nonblocking Using SFTP without blocking
+
+By default every sftp function waits for the reply of the server, and
+sftp_new() requires a blocking SSH session. A program built around an event
+loop can switch an sftp session to non-blocking mode with
+sftp_set_blocking(). The default mode does not change for programs that do
+not call it.
+
+In non-blocking mode a function that would have to wait returns instead:
+  - functions returning an integer return SSH_AGAIN,
+  - functions returning a pointer return NULL, and sftp_is_pending()
+    returns 1.
+
+The program then waits until the socket of the session (ssh_get_fd()) is
+readable, and calls the same function again with the same arguments. Only
+one such operation can be in progress per sftp session; the sftp aio API can
+be used to keep several reads and writes in flight.
+
+Since sftp_new() refuses a non-blocking SSH session, the channel is opened
+by hand:
+
+@code
+#include <libssh/sftp.h>
+
+/* Wait for the socket, as the event loop of the program would */
+static void wait_socket(ssh_session session)
+{
+  struct pollfd pfd = {
+    .fd = ssh_get_fd(session),
+    .events = POLLIN,
+  };
+
+  if (ssh_get_poll_flags(session) & SSH_WRITE_PENDING)
+  {
+    pfd.events |= POLLOUT;
+  }
+  poll(&pfd, 1, 1000);
+}
+
+sftp_session sftp_start_nonblocking(ssh_session session)
+{
+  ssh_channel channel;
+  sftp_session sftp;
+  int rc;
+
+  ssh_set_blocking(session, 0);
+
+  channel = ssh_channel_new(session);
+  if (channel == NULL)
+  {
+    return NULL;
+  }
+
+  while ((rc = ssh_channel_open_session(channel)) == SSH_AGAIN)
+  {
+    wait_socket(session);
+  }
+  while (rc == SSH_OK &&
+         (rc = ssh_channel_request_sftp(channel)) == SSH_AGAIN)
+  {
+    wait_socket(session);
+  }
+  if (rc != SSH_OK)
+  {
+    ssh_channel_free(channel);
+    return NULL;
+  }
+
+  sftp = sftp_new_channel(session, channel);
+  if (sftp == NULL)
+  {
+    ssh_channel_free(channel);
+    return NULL;
+  }
+
+  sftp_set_blocking(sftp, 0);
+
+  while ((rc = sftp_init(sftp)) == SSH_AGAIN)
+  {
+    wait_socket(session);
+  }
+  if (rc != SSH_OK)
+  {
+    sftp_free(sftp);
+    return NULL;
+  }
+
+  return sftp;
+}
+@endcode
+
+Each operation is then called until it has finished:
+
+@code
+int sftp_stat_nonblocking(ssh_session session, sftp_session sftp,
+                          const char *path)
+{
+  sftp_attributes attributes;
+
+  while ((attributes = sftp_stat(sftp, path)) == NULL &&
+         sftp_is_pending(sftp))
+  {
+    wait_socket(session);
+  }
+  if (attributes == NULL)
+  {
+    fprintf(stderr, "Can't stat %s: %s\n", path, ssh_get_error(session));
+    return SSH_ERROR;
+  }
+
+  printf("%s: %llu bytes\n", path,
+         (long long unsigned int) attributes->size);
+  sftp_attributes_free(attributes);
+
+  return SSH_OK;
+}
+@endcode
+
+The program examples/sftp_nonblocking.c runs a complete sequence of
+operations this way.
+
 @subsection sftp_ls Listing the contents of a directory
 
 The functions sftp_opendir(), sftp_readdir(), sftp_dir_eof(),
