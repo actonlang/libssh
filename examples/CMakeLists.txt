@@ -30,6 +30,10 @@ if (UNIX AND NOT WIN32)
         target_compile_options(samplesftp PRIVATE ${DEFAULT_C_COMPILE_FLAGS})
         target_link_libraries(samplesftp ssh::ssh)
 
+        add_executable(sftp_nonblocking sftp_nonblocking.c ${examples_SRCS})
+        target_compile_options(sftp_nonblocking PRIVATE ${DEFAULT_C_COMPILE_FLAGS})
+        target_link_libraries(sftp_nonblocking ssh::ssh)
+
         if (WITH_SERVER)
             add_executable(sample_sftpserver sample_sftpserver.c ${examples_SRCS})
             target_compile_options(sample_sftpserver PRIVATE ${DEFAULT_C_COMPILE_FLAGS})
