@@ -80,6 +80,7 @@ if (WITH_SFTP)
         torture_sftp_recv_response_msg
         torture_sftp_get_users_groups_by_id
         torture_sftp_request_id
+        torture_sftp_nonblocking
         ${SFTP_BENCHMARK_TESTS})
 endif (WITH_SFTP)
 
