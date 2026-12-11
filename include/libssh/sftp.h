@@ -110,6 +110,9 @@ struct sftp_session_struct {
     sftp_packet read_packet;
     sftp_limits_t limits;
     struct ssh_list *outstanding_ids;
+    /* State of the non-blocking mode, NULL until sftp_set_blocking() is
+     * called for the first time */
+    struct sftp_nonblocking_struct *nonblocking;
 };
 
 struct sftp_packet_struct {

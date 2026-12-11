@@ -379,6 +379,7 @@ void sftp_free(sftp_session sftp)
 
     sftp_ext_free(sftp->ext);
     sftp_limits_free(sftp->limits);
+    sftp_nonblocking_free(sftp->nonblocking);
 
     id_it = ssh_list_get_iterator(sftp->outstanding_ids);
     for (; id_it != NULL; id_it = id_it->next) {

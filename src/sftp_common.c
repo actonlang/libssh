@@ -31,6 +31,7 @@
 #include "libssh/sftp.h"
 #include "libssh/sftp_priv.h"
 #include "libssh/buffer.h"
+#include "libssh/channels.h"
 #include "libssh/session.h"
 #include "libssh/bytearray.h"
 
@@ -38,6 +39,8 @@
 
 /* Buffer size maximum is 256M */
 #define SFTP_PACKET_SIZE_MAX 0x10000000
+
+static int sftp_nonblocking_packet_write(sftp_session sftp, ssh_buffer packet);
 
 sftp_packet sftp_packet_read(sftp_session sftp)
 {
@@ -192,6 +195,10 @@ int sftp_packet_write(sftp_session sftp, uint8_t type, ssh_buffer payload)
         ssh_set_error_oom(sftp->session);
         sftp_set_error(sftp, SSH_FX_FAILURE);
         return -1;
+    }
+
+    if (sftp->nonblocking != NULL) {
+        return sftp_nonblocking_packet_write(sftp, payload);
     }
 
     size = ssh_channel_write(sftp->channel,
@@ -925,6 +932,735 @@ int sftp_read_and_dispatch(sftp_session sftp)
     return 0;
 }
 
+/*
+ * Non-blocking mode, see sftp_set_blocking().
+ *
+ * The original client reads a packet with blocking channel reads until it is
+ * complete, and writes it with a single ssh_channel_write(). On a session
+ * that must not wait, both can stop half way, which loses data. Once
+ * sftp->nonblocking is set, the client uses the functions below instead:
+ *
+ * - Everything the channel has received is moved into in_buffer, and a packet
+ *   is taken out of it only once it is complete.
+ * - A packet is written as far as the channel window of the server allows,
+ *   and the rest is kept in out_buffer and written by the following calls.
+ *
+ * In blocking mode (nonblocking->blocking set), the functions wait with
+ * ssh_handle_packets_termination() until they can make progress.
+ */
+
+/* Allocate the state of the non-blocking mode */
+struct sftp_nonblocking_struct *sftp_nonblocking_new(void)
+{
+    struct sftp_nonblocking_struct *nb = NULL;
+
+    nb = calloc(1, sizeof(struct sftp_nonblocking_struct));
+    if (nb == NULL) {
+        return NULL;
+    }
+
+    nb->blocking = 1;
+
+    nb->in_buffer = ssh_buffer_new();
+    if (nb->in_buffer == NULL) {
+        goto error;
+    }
+
+    nb->out_buffer = ssh_buffer_new();
+    if (nb->out_buffer == NULL) {
+        goto error;
+    }
+
+    return nb;
+
+error:
+    sftp_nonblocking_free(nb);
+    return NULL;
+}
+
+/*
+ * End the operation in progress. Its data stays with the request until the
+ * caller takes it with sftp_request_take_data(), or the next request frees it.
+ */
+static void sftp_request_finish(struct sftp_request_struct *request)
+{
+    request->op = SFTP_REQUEST_NONE;
+    request->object = NULL;
+    request->id = 0;
+    request->sent = false;
+    request->stage = 0;
+}
+
+/* Forget the request of the operation in progress and free its data */
+static void sftp_request_clear(struct sftp_request_struct *request)
+{
+    if (request->data != NULL && request->data_free != NULL) {
+        request->data_free(request->data);
+    }
+    ZERO_STRUCTP(request);
+}
+
+/* Free the stage and data set with sftp_request_next_stage() */
+static void sftp_request_clear_next(struct sftp_nonblocking_struct *nb)
+{
+    if (nb->next_data != NULL && nb->next_data_free != NULL) {
+        nb->next_data_free(nb->next_data);
+    }
+    nb->next_stage = 0;
+    nb->next_data = NULL;
+    nb->next_data_free = NULL;
+}
+
+void sftp_nonblocking_free(struct sftp_nonblocking_struct *nb)
+{
+    if (nb == NULL) {
+        return;
+    }
+
+    sftp_request_clear(&nb->request);
+    sftp_request_clear_next(nb);
+    SSH_BUFFER_FREE(nb->in_buffer);
+    SSH_BUFFER_FREE(nb->out_buffer);
+    SAFE_FREE(nb);
+}
+
+/*
+ * Whether ssh_channel_write() can send now: not during a key exchange, when it
+ * would wait (blocking session) or send nothing (non-blocking session).
+ */
+static bool sftp_nonblocking_can_write(ssh_session session)
+{
+    switch (session->session_state) {
+    case SSH_SESSION_STATE_DH:
+    case SSH_SESSION_STATE_INITIAL_KEX:
+    case SSH_SESSION_STATE_KEXINIT_RECEIVED:
+        return false;
+    default:
+        return true;
+    }
+}
+
+/*
+ * Termination function for sftp_nonblocking_wait(): stop waiting as soon as
+ * there is something to read, something queued can be written, or the
+ * channel or the session has failed.
+ */
+static int sftp_nonblocking_termination(void *user)
+{
+    sftp_session sftp = (sftp_session)user;
+    ssh_channel channel = sftp->channel;
+    uint32_t queued;
+    bool can_write;
+
+    if (ssh_buffer_get_len(channel->stdout_buffer) > 0) {
+        return 1;
+    }
+
+    queued = ssh_buffer_get_len(sftp->nonblocking->out_buffer);
+    if (queued > 0 && channel->remote_window > 0) {
+        can_write = sftp_nonblocking_can_write(sftp->session);
+        if (can_write) {
+            return 1;
+        }
+    }
+
+    if (channel->remote_eof != 0 ||
+        channel->state != SSH_CHANNEL_STATE_OPEN ||
+        sftp->session->session_state == SSH_SESSION_STATE_ERROR) {
+        return 1;
+    }
+
+    return 0;
+}
+
+/*
+ * Write as much of out_buffer as the channel window of the server allows.
+ *
+ * Writing no more than the window means that ssh_channel_write() never has to
+ * wait for the server to grow the window.
+ *
+ * Returns SSH_OK when out_buffer is empty, SSH_AGAIN when data is left in it,
+ * SSH_ERROR on error.
+ */
+static int sftp_nonblocking_flush(sftp_session sftp)
+{
+    ssh_buffer out_buffer = sftp->nonblocking->out_buffer;
+    uint32_t queued;
+    uint32_t window;
+    int written;
+
+    queued = ssh_buffer_get_len(out_buffer);
+    if (queued == 0) {
+        return SSH_OK;
+    }
+
+    window = ssh_channel_window_size(sftp->channel);
+    if (window == 0) {
+        return SSH_AGAIN;
+    }
+
+    written = ssh_channel_write(sftp->channel,
+                                ssh_buffer_get(out_buffer),
+                                MIN(queued, window));
+    if (written < 0) {
+        sftp_set_error(sftp, SSH_FX_FAILURE);
+        return SSH_ERROR;
+    }
+
+    ssh_buffer_pass_bytes(out_buffer, (uint32_t)written);
+    if ((uint32_t)written < queued) {
+        return SSH_AGAIN;
+    }
+
+    return SSH_OK;
+}
+
+/*
+ * Queue a complete sftp packet (length and type included) for sending.
+ *
+ * If nothing is queued yet, the packet is written directly as far as the
+ * window allows, and only the rest is copied to out_buffer.
+ *
+ * Returns the length of the packet on success, so that the callers see the
+ * whole packet as written, or -1 on error.
+ */
+static int sftp_nonblocking_packet_write(sftp_session sftp, ssh_buffer packet)
+{
+    ssh_buffer out_buffer = sftp->nonblocking->out_buffer;
+    const uint8_t *data = NULL;
+    uint32_t len;
+    uint32_t left;
+    uint32_t window;
+    uint32_t queued;
+    int written;
+    int rc;
+
+    data = ssh_buffer_get(packet);
+    len = ssh_buffer_get_len(packet);
+    left = len;
+
+    queued = ssh_buffer_get_len(out_buffer);
+    if (queued == 0) {
+        window = ssh_channel_window_size(sftp->channel);
+        if (window > 0) {
+            written = ssh_channel_write(sftp->channel, data, MIN(left, window));
+            if (written < 0) {
+                sftp_set_error(sftp, SSH_FX_FAILURE);
+                return -1;
+            }
+            data += written;
+            left -= (uint32_t)written;
+        }
+    }
+
+    if (left > 0) {
+        rc = ssh_buffer_add_data(out_buffer, data, left);
+        if (rc < 0) {
+            ssh_set_error_oom(sftp->session);
+            sftp_set_error(sftp, SSH_FX_FAILURE);
+            return -1;
+        }
+        SSH_LOG(SSH_LOG_PACKET,
+                "Queued %" PRIu32 " bytes of an sftp packet of %" PRIu32
+                " bytes until the server grows the channel window",
+                left,
+                len);
+    }
+
+    return (int)len;
+}
+
+/*
+ * One round of input and output that does not wait: write what is queued,
+ * process what has arrived on the socket, and move everything the channel has
+ * received into in_buffer.
+ */
+static int sftp_nonblocking_receive(sftp_session sftp)
+{
+    ssh_buffer in_buffer = sftp->nonblocking->in_buffer;
+    void *dest = NULL;
+    int available;
+    int nread;
+    int rc;
+
+    rc = sftp_nonblocking_flush(sftp);
+    if (rc == SSH_ERROR) {
+        return SSH_ERROR;
+    }
+
+    available = ssh_channel_poll(sftp->channel, 0);
+    if (available == SSH_ERROR) {
+        sftp_set_error(sftp, SSH_FX_FAILURE);
+        return SSH_ERROR;
+    }
+
+    if (available > 0) {
+        dest = ssh_buffer_allocate(in_buffer, (uint32_t)available);
+        if (dest == NULL) {
+            ssh_set_error_oom(sftp->session);
+            sftp_set_error(sftp, SSH_FX_FAILURE);
+            return SSH_ERROR;
+        }
+
+        /* The data is already in the channel buffer, so this does not wait */
+        nread = ssh_channel_read_timeout(sftp->channel,
+                                         dest,
+                                         (uint32_t)available,
+                                         0,
+                                         SSH_TIMEOUT_NONBLOCKING);
+        if (nread < 0) {
+            ssh_buffer_pass_bytes_end(in_buffer, (uint32_t)available);
+            sftp_set_error(sftp, SSH_FX_FAILURE);
+            return SSH_ERROR;
+        }
+        if (nread < available) {
+            ssh_buffer_pass_bytes_end(in_buffer,
+                                      (uint32_t)(available - nread));
+        }
+    }
+
+    /* Processing the socket may have grown the window of the server */
+    rc = sftp_nonblocking_flush(sftp);
+    if (rc == SSH_ERROR) {
+        return SSH_ERROR;
+    }
+
+    return SSH_OK;
+}
+
+/*
+ * Take the next complete packet out of in_buffer into sftp->read_packet.
+ *
+ * Returns SSH_OK if a packet was taken, SSH_AGAIN if in_buffer does not hold a
+ * complete packet yet, SSH_ERROR on error.
+ */
+static int sftp_nonblocking_parse(sftp_session sftp)
+{
+    ssh_buffer in_buffer = sftp->nonblocking->in_buffer;
+    sftp_packet packet = sftp->read_packet;
+    const uint8_t *data = NULL;
+    uint32_t available;
+    uint32_t size;
+    int rc;
+
+    available = ssh_buffer_get_len(in_buffer);
+    if (available < sizeof(uint32_t)) {
+        return SSH_AGAIN;
+    }
+
+    data = ssh_buffer_get(in_buffer);
+    size = PULL_BE_U32(data, 0);
+    if (size == 0 || size > SFTP_PACKET_SIZE_MAX) {
+        ssh_set_error(sftp->session, SSH_FATAL, "Invalid sftp packet size!");
+        sftp_set_error(sftp, SSH_FX_FAILURE);
+        return SSH_ERROR;
+    }
+
+    if (available - sizeof(uint32_t) < size) {
+        return SSH_AGAIN;
+    }
+
+    /* sftp_get_message() takes the payload over, so it may be NULL */
+    if (packet->payload == NULL) {
+        packet->payload = ssh_buffer_new();
+        if (packet->payload == NULL) {
+            ssh_set_error_oom(sftp->session);
+            sftp_set_error(sftp, SSH_FX_FAILURE);
+            return SSH_ERROR;
+        }
+    } else {
+        rc = ssh_buffer_reinit(packet->payload);
+        if (rc != 0) {
+            ssh_set_error_oom(sftp->session);
+            sftp_set_error(sftp, SSH_FX_FAILURE);
+            return SSH_ERROR;
+        }
+    }
+
+    packet->sftp = sftp;
+    packet->type = PULL_BE_U8(data, sizeof(uint32_t));
+
+    if (size > sizeof(uint8_t)) {
+        rc = ssh_buffer_add_data(packet->payload,
+                                 data + sizeof(uint32_t) + sizeof(uint8_t),
+                                 size - sizeof(uint8_t));
+        if (rc < 0) {
+            ssh_set_error_oom(sftp->session);
+            sftp_set_error(sftp, SSH_FX_FAILURE);
+            return SSH_ERROR;
+        }
+    }
+
+    ssh_buffer_pass_bytes(in_buffer, sizeof(uint32_t) + size);
+
+    return SSH_OK;
+}
+
+/* Fail if no more data can arrive on the channel */
+static int sftp_nonblocking_check_channel(sftp_session sftp)
+{
+    int is_eof;
+    int is_closed;
+
+    is_eof = ssh_channel_is_eof(sftp->channel);
+    is_closed = ssh_channel_is_closed(sftp->channel);
+    if (is_eof != 0 || is_closed != 0) {
+        ssh_set_error(sftp->session,
+                      SSH_FATAL,
+                      "Received EOF while reading sftp packet");
+        sftp_set_error(sftp, SSH_FX_EOF);
+        return SSH_ERROR;
+    }
+
+    return SSH_OK;
+}
+
+/*
+ * Wait until the channel has new data, queued data can be written, or the
+ * session timeout expires.
+ *
+ * Returns SSH_OK, SSH_AGAIN if the timeout expired, SSH_ERROR on error.
+ */
+static int sftp_nonblocking_wait(sftp_session sftp)
+{
+    int rc;
+
+    rc = ssh_handle_packets_termination(sftp->session,
+                                        SSH_TIMEOUT_DEFAULT,
+                                        sftp_nonblocking_termination,
+                                        sftp);
+    if (rc == SSH_ERROR) {
+        sftp_set_error(sftp, SSH_FX_FAILURE);
+    }
+
+    return rc;
+}
+
+int sftp_nonblocking_packet_read(sftp_session sftp, bool blocking)
+{
+    int rc;
+
+    for (;;) {
+        rc = sftp_nonblocking_parse(sftp);
+        if (rc != SSH_AGAIN) {
+            return rc;
+        }
+
+        rc = sftp_nonblocking_receive(sftp);
+        if (rc == SSH_ERROR) {
+            return SSH_ERROR;
+        }
+
+        rc = sftp_nonblocking_parse(sftp);
+        if (rc != SSH_AGAIN) {
+            return rc;
+        }
+
+        rc = sftp_nonblocking_check_channel(sftp);
+        if (rc == SSH_ERROR) {
+            return SSH_ERROR;
+        }
+
+        if (!blocking) {
+            return SSH_AGAIN;
+        }
+
+        rc = sftp_nonblocking_wait(sftp);
+        if (rc != SSH_OK) {
+            return rc;
+        }
+    }
+}
+
+/* Queue every complete reply in in_buffer for sftp_dequeue() */
+static int sftp_nonblocking_dispatch(sftp_session sftp)
+{
+    sftp_message msg = NULL;
+    int rc;
+
+    for (;;) {
+        rc = sftp_nonblocking_parse(sftp);
+        if (rc == SSH_AGAIN) {
+            return SSH_OK;
+        }
+        if (rc == SSH_ERROR) {
+            return SSH_ERROR;
+        }
+
+        msg = sftp_get_message(sftp->read_packet);
+        if (msg == NULL) {
+            return SSH_ERROR;
+        }
+
+        rc = sftp_enqueue(sftp, msg);
+        if (rc < 0) {
+            sftp_message_free(msg);
+            return SSH_ERROR;
+        }
+    }
+}
+
+/* sftp_recv_response_msg() for the non-blocking mode */
+static int sftp_nonblocking_recv_response_msg(sftp_session sftp,
+                                              uint32_t id,
+                                              bool blocking,
+                                              sftp_message *msg_ptr)
+{
+    sftp_message msg = NULL;
+    int rc;
+
+    for (;;) {
+        msg = sftp_dequeue(sftp, id);
+        if (msg != NULL) {
+            break;
+        }
+
+        rc = sftp_nonblocking_receive(sftp);
+        if (rc == SSH_ERROR) {
+            return SSH_ERROR;
+        }
+
+        rc = sftp_nonblocking_dispatch(sftp);
+        if (rc == SSH_ERROR) {
+            return SSH_ERROR;
+        }
+
+        msg = sftp_dequeue(sftp, id);
+        if (msg != NULL) {
+            break;
+        }
+
+        rc = sftp_nonblocking_check_channel(sftp);
+        if (rc == SSH_ERROR) {
+            return SSH_ERROR;
+        }
+
+        if (!blocking) {
+            return SSH_AGAIN;
+        }
+
+        rc = sftp_nonblocking_wait(sftp);
+        if (rc != SSH_OK) {
+            return rc;
+        }
+    }
+
+    *msg_ptr = msg;
+    return SSH_OK;
+}
+
+/*
+ * Requests of the operation in progress.
+ *
+ * A client function that can return SSH_AGAIN uses these three functions
+ * instead of sftp_get_new_id(), sftp_packet_write() and
+ * sftp_recv_response_msg(). Called again after SSH_AGAIN, it gets the id of
+ * the request it sent before, does not send it again, and continues waiting
+ * for its reply. While sftp->nonblocking is NULL they only call the original
+ * functions, so blocking mode is not affected.
+ */
+
+int sftp_request_id(sftp_session sftp,
+                    enum sftp_request_op op,
+                    const void *object,
+                    uint32_t *id)
+{
+    struct sftp_nonblocking_struct *nb = sftp->nonblocking;
+    struct sftp_request_struct *request = NULL;
+    int rc;
+
+    if (nb == NULL) {
+        return sftp_get_new_id(sftp, id);
+    }
+
+    request = &nb->request;
+    if (request->sent) {
+        if (request->op == op && request->object == object) {
+            *id = request->id;
+            sftp_request_clear_next(nb);
+            return SSH_OK;
+        }
+
+        ssh_set_error(sftp->session,
+                      SSH_REQUEST_DENIED,
+                      "Another sftp operation is in progress, call it again "
+                      "until it has finished");
+        sftp_set_error(sftp, SSH_FX_FAILURE);
+        sftp_request_clear_next(nb);
+        return SSH_ERROR;
+    }
+
+    rc = sftp_get_new_id(sftp, id);
+    if (rc != SSH_OK) {
+        sftp_request_clear_next(nb);
+        return rc;
+    }
+
+    /* An earlier operation that failed before sending its request */
+    sftp_request_clear(request);
+
+    request->op = op;
+    request->object = object;
+    request->id = *id;
+    request->stage = nb->next_stage;
+    request->data = nb->next_data;
+    request->data_free = nb->next_data_free;
+
+    nb->next_stage = 0;
+    nb->next_data = NULL;
+    nb->next_data_free = NULL;
+
+    return SSH_OK;
+}
+
+bool sftp_request_is_sent(sftp_session sftp, uint32_t id)
+{
+    struct sftp_nonblocking_struct *nb = sftp->nonblocking;
+
+    if (nb == NULL) {
+        return false;
+    }
+
+    return nb->request.sent && nb->request.id == id;
+}
+
+int sftp_request_send(sftp_session sftp,
+                      uint32_t id,
+                      uint8_t type,
+                      ssh_buffer payload)
+{
+    struct sftp_nonblocking_struct *nb = sftp->nonblocking;
+    bool sent;
+    int rc;
+
+    if (nb == NULL) {
+        return sftp_packet_write(sftp, type, payload);
+    }
+
+    /* Sent by an earlier call of the same operation */
+    sent = sftp_request_is_sent(sftp, id);
+    if (sent) {
+        return 0;
+    }
+
+    rc = sftp_packet_write(sftp, type, payload);
+    if (rc < 0) {
+        return rc;
+    }
+
+    if (nb->request.op != SFTP_REQUEST_NONE && nb->request.id == id) {
+        nb->request.sent = true;
+    }
+
+    return rc;
+}
+
+int sftp_request_wait(sftp_session sftp,
+                      uint32_t id,
+                      bool blocking,
+                      sftp_message *msg)
+{
+    struct sftp_nonblocking_struct *nb = sftp->nonblocking;
+    int rc;
+
+    rc = sftp_recv_response_msg(sftp, id, blocking, msg);
+    if (nb == NULL || rc == SSH_AGAIN) {
+        return rc;
+    }
+
+    /* The operation has finished, see sftp_request_take_data() */
+    if (nb->request.id == id) {
+        sftp_request_finish(&nb->request);
+    }
+
+    return rc;
+}
+
+int sftp_request_stage(sftp_session sftp, enum sftp_request_op op)
+{
+    struct sftp_nonblocking_struct *nb = sftp->nonblocking;
+
+    if (nb == NULL || !nb->request.sent || nb->request.op != op) {
+        return 0;
+    }
+
+    return nb->request.stage;
+}
+
+void *sftp_request_data(sftp_session sftp)
+{
+    struct sftp_nonblocking_struct *nb = sftp->nonblocking;
+
+    if (nb == NULL) {
+        return NULL;
+    }
+
+    return nb->request.data;
+}
+
+void *sftp_request_take_data(sftp_session sftp)
+{
+    struct sftp_nonblocking_struct *nb = sftp->nonblocking;
+    void *data = NULL;
+
+    if (nb == NULL) {
+        return NULL;
+    }
+
+    data = nb->request.data;
+    nb->request.data = NULL;
+    nb->request.data_free = NULL;
+
+    return data;
+}
+
+void sftp_request_next_stage(sftp_session sftp,
+                             int stage,
+                             void *data,
+                             void (*data_free)(void *data))
+{
+    struct sftp_nonblocking_struct *nb = sftp->nonblocking;
+
+    if (nb == NULL) {
+        if (data != NULL && data_free != NULL) {
+            data_free(data);
+        }
+        return;
+    }
+
+    sftp_request_clear_next(nb);
+    nb->next_stage = stage;
+    nb->next_data = data;
+    nb->next_data_free = data_free;
+}
+
+void sftp_request_mark_sent(sftp_session sftp,
+                            enum sftp_request_op op,
+                            int stage)
+{
+    struct sftp_nonblocking_struct *nb = sftp->nonblocking;
+
+    if (nb == NULL) {
+        return;
+    }
+
+    sftp_request_clear(&nb->request);
+    nb->request.op = op;
+    nb->request.sent = true;
+    nb->request.stage = stage;
+}
+
+void sftp_request_done(sftp_session sftp)
+{
+    struct sftp_nonblocking_struct *nb = sftp->nonblocking;
+
+    if (nb == NULL) {
+        return;
+    }
+
+    sftp_request_finish(&nb->request);
+}
+
 int sftp_recv_response_msg(sftp_session sftp,
                            uint32_t id,
                            bool blocking,
@@ -941,6 +1677,14 @@ int sftp_recv_response_msg(sftp_session sftp,
         ssh_set_error_invalid(sftp->session);
         sftp_set_error(sftp, SSH_FX_FAILURE);
         return SSH_ERROR;
+    }
+
+    if (sftp->nonblocking != NULL) {
+        /* A non-blocking sftp session never waits, whatever the caller asks */
+        if (sftp->nonblocking->blocking == 0) {
+            blocking = false;
+        }
+        return sftp_nonblocking_recv_response_msg(sftp, id, blocking, msg_ptr);
     }
 
     SSH_LOG(SSH_LOG_PACKET,
